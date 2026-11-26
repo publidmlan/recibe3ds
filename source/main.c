@@ -8,6 +8,7 @@
  */
 
 #include <3ds.h>
+#include <3ds/util/utf.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,22 +109,30 @@ typedef struct {
 
 static ClientSlot g_slots[MAX_CLIENTS];
 
-/* Escritor en segundo plano: mientras el hilo principal sigue recibiendo por
-   red, este hilo vuelca los bloques llenos a la SD. Alterna dos buffers. */
+/* Cola circular de 8 bloques, como include/circular_queue.hh de 3hs.
+   El lector copia cada bloque y sigue recibiendo: nunca espera a la SD.
+   Un unico hilo drena la cola con FSFILE_Write(..., FS_WRITE_FLUSH). */
+#define WQ_SLOTS        8
+
 typedef struct {
-    int       fd;
-    AppState *st;
-    char    (*bufs)[WRITE_CHUNK];
-    size_t    len[2];
-    int       ready;              /* indice listo para escribir, -1 si no */
-    int       writing;            /* indice en escritura, -1 si no */
-    bool      quit;
-    bool      failed;
+    char    data[WRITE_CHUNK];
+    size_t  len;
+} WQItem;
+
+typedef struct {
+    WQItem    items[WQ_SLOTS];
+    int       head, tail, count;
+    char      acc[WRITE_CHUNK];
+    size_t    acc_used;
+    u64       offset;
+    bool      quit, failed;
     char      err[128];
     LightLock lock;
-    CondVar   cond;
+    CondVar   have_space, have_data;
     Thread    thread;
-} Writer;
+    Handle    file;
+    AppState *st;
+} WriteQueue;
 
 /* ------------------------------------------------------------------ */
 /* Utilidades generales                                                */
@@ -622,157 +631,139 @@ static int send_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
-/* Escribe un bloque completo y deja el errno en el mensaje de error. */
-static bool write_all_file(AppState *st, int fd, const char *p, size_t len,
-                           char *err, size_t errcap)
+/* Escritura real en SD: la misma llamada que usa 3hs para archivos. */
+static bool wq_write_block(WriteQueue *q, const char *data, size_t len)
 {
-    size_t left = len;
+    u32 written = 0;
+    u64 t0 = osGetTime();
+    Result r = FSFILE_Write(q->file, &written, q->offset, data,
+                            (u32)len, FS_WRITE_FLUSH);
 
-    st->diag_write_calls++;
-    st->diag_written += len;
-    while (left > 0) {
-        u64 t0 = osGetTime();
-        ssize_t w = write(fd, p, left);
-        st->diag_write_ms += osGetTime() - t0;
-        if (w < 0) {
-            snprintf(err, errcap, "Error SD %d al escribir", errno);
-            return false;
-        }
-        if (w == 0) {
-            snprintf(err, errcap, "La SD no acepto mas datos");
-            return false;
-        }
-        p += w;
-        left -= (size_t)w;
-    }
-    return true;
-}
-
-static void writer_thread(void *arg)
-{
-    Writer *w = (Writer *)arg;
-
-    for (;;) {
-        LightLock_Lock(&w->lock);
-        while (w->ready < 0 && !w->quit)
-            CondVar_Wait(&w->cond, &w->lock);
-        if (w->quit && w->ready < 0) {
-            LightLock_Unlock(&w->lock);
-            break;
-        }
-        int idx = w->ready;
-        size_t len = w->len[idx];
-        w->ready = -1;
-        w->writing = idx;
-        LightLock_Unlock(&w->lock);
-
-        write_all_file(w->st, w->fd, w->bufs[idx], len,
-                       w->err, sizeof(w->err));
-
-        LightLock_Lock(&w->lock);
-        w->writing = -1;
-        if (w->err[0])
-            w->failed = true;
-        CondVar_Broadcast(&w->cond);
-        LightLock_Unlock(&w->lock);
-    }
-}
-
-static void writer_init(Writer *w, AppState *st, int fd,
-                        char (*bufs)[WRITE_CHUNK])
-{
-    static u32 stack[0x2000] __attribute__((aligned(8)));
-
-    memset(w, 0, sizeof(*w));
-    w->fd = fd;
-    w->st = st;
-    w->bufs = bufs;
-    w->ready = -1;
-    w->writing = -1;
-    LightLock_Init(&w->lock);
-    CondVar_Init(&w->cond);
-    w->thread = threadCreate(writer_thread, w, sizeof(stack), 0x20, 0, false);
-}
-
-/* Espera a que este buffer no este en poder del escritor. */
-static bool writer_acquire(Writer *w, int idx)
-{
-    if (!w->thread)
-        return true;
-    LightLock_Lock(&w->lock);
-    while ((w->ready == idx || w->writing == idx) && !w->failed)
-        CondVar_Wait(&w->cond, &w->lock);
-    bool ok = !w->failed;
-    LightLock_Unlock(&w->lock);
-    return ok;
-}
-
-static bool writer_submit(Writer *w, int idx, size_t len)
-{
-    if (!w->thread) {
-        if (!write_all_file(w->st, w->fd, w->bufs[idx], len,
-                            w->err, sizeof(w->err)))
-            w->failed = true;
-        return !w->failed;
-    }
-
-    LightLock_Lock(&w->lock);
-    while (w->ready >= 0 && !w->failed)
-        CondVar_Wait(&w->cond, &w->lock);
-    if (w->failed) {
-        LightLock_Unlock(&w->lock);
+    q->st->diag_write_ms += osGetTime() - t0;
+    q->st->diag_write_calls++;
+    q->st->diag_written += len;
+    if (R_FAILED(r)) {
+        snprintf(q->err, sizeof(q->err), "Error SD %08lX", (unsigned long)r);
         return false;
     }
-    w->len[idx] = len;
-    w->ready = idx;
-    CondVar_Signal(&w->cond);
-    LightLock_Unlock(&w->lock);
+    if (written != len) {
+        snprintf(q->err, sizeof(q->err), "Escritura incompleta en SD");
+        return false;
+    }
+    q->offset += len;
     return true;
 }
 
-static bool writer_finish(Writer *w)
+static void wq_thread(void *arg)
 {
-    if (!w->thread)
-        return !w->failed;
+    WriteQueue *q = (WriteQueue *)arg;
 
-    LightLock_Lock(&w->lock);
-    w->quit = true;
-    CondVar_Broadcast(&w->cond);
-    LightLock_Unlock(&w->lock);
-    threadJoin(w->thread, U64_MAX);
-    return !w->failed;
+    for (;;) {
+        LightLock_Lock(&q->lock);
+        while (q->count == 0 && !q->quit)
+            CondVar_Wait(&q->have_data, &q->lock);
+        if (q->quit && q->count == 0) {
+            LightLock_Unlock(&q->lock);
+            break;
+        }
+        /* Al haber contado menos, solo queda un hueco libre: nadie puede
+           sobrescribir este item mientras se esta escribiendo. */
+        WQItem *it = &q->items[q->tail];
+        q->tail = (q->tail + 1) % WQ_SLOTS;
+        q->count--;
+        CondVar_Signal(&q->have_space);
+        size_t len = it->len;
+        const char *data = it->data;
+        LightLock_Unlock(&q->lock);
+
+        if (!wq_write_block(q, data, len)) {
+            LightLock_Lock(&q->lock);
+            q->failed = true;
+            CondVar_Broadcast(&q->have_space);
+            LightLock_Unlock(&q->lock);
+        }
+    }
 }
 
-/* TCP entrega trozos pequenos. Los juntamos en un buffer y, cuando se llena,
-   se lo pasamos al hilo escritor sin esperar a que termine de escribir. */
-static bool buffer_write(Writer *w, const char *data, size_t len,
-                         int *idx, size_t *used, char *err, size_t errcap)
+static void wq_init(WriteQueue *q, AppState *st, Handle file)
+{
+    static u32 stack[0x8000] __attribute__((aligned(8)));
+
+    memset(q, 0, sizeof(*q));
+    q->st = st;
+    q->file = file;
+    q->acc_used = 0;
+    q->offset = 0;
+    q->head = q->tail = q->count = 0;
+    LightLock_Init(&q->lock);
+    CondVar_Init(&q->have_space);
+    CondVar_Init(&q->have_data);
+    q->thread = threadCreate(wq_thread, q, sizeof(stack), 0x20, 0, false);
+}
+
+static bool wq_submit(WriteQueue *q, const char *data, size_t len,
+                      char *err, size_t errcap)
+{
+    LightLock_Lock(&q->lock);
+    while (q->count == WQ_SLOTS && !q->failed)
+        CondVar_Wait(&q->have_space, &q->lock);
+    if (q->failed) {
+        snprintf(err, errcap, "%s", q->err);
+        LightLock_Unlock(&q->lock);
+        return false;
+    }
+    WQItem *it = &q->items[q->head];
+    it->len = len;
+    memcpy(it->data, data, len);
+    q->head = (q->head + 1) % WQ_SLOTS;
+    q->count++;
+    CondVar_Signal(&q->have_data);
+    LightLock_Unlock(&q->lock);
+    return true;
+}
+
+/* Juntamos los trozos TCP en bloques de 64 KB y los metemos en la cola. */
+static bool wq_write(WriteQueue *q, const char *data, size_t len,
+                     char *err, size_t errcap)
 {
     size_t off = 0;
 
     while (off < len) {
-        size_t space = WRITE_CHUNK - *used;
+        size_t space = WRITE_CHUNK - q->acc_used;
         size_t take = len - off;
         if (take > space)
             take = space;
-        memcpy(w->bufs[*idx] + *used, data + off, take);
-        *used += take;
+        memcpy(q->acc + q->acc_used, data + off, take);
+        q->acc_used += take;
         off += take;
-
-        if (*used == WRITE_CHUNK) {
-            if (!writer_submit(w, *idx, WRITE_CHUNK)) {
-                snprintf(err, errcap, "%s", w->err);
+        if (q->acc_used == WRITE_CHUNK) {
+            if (!wq_submit(q, q->acc, WRITE_CHUNK, err, errcap))
                 return false;
-            }
-            *used = 0;
-            *idx ^= 1;
-            if (!writer_acquire(w, *idx)) {
-                snprintf(err, errcap, "%s", w->err);
-                return false;
-            }
+            q->acc_used = 0;
         }
     }
     return true;
+}
+
+static bool wq_flush(WriteQueue *q, char *err, size_t errcap)
+{
+    if (q->acc_used == 0)
+        return !q->failed;
+    if (!wq_submit(q, q->acc, q->acc_used, err, errcap))
+        return false;
+    q->acc_used = 0;
+    return true;
+}
+
+static bool wq_finish(WriteQueue *q)
+{
+    LightLock_Lock(&q->lock);
+    q->quit = true;
+    CondVar_Broadcast(&q->have_data);
+    LightLock_Unlock(&q->lock);
+    if (q->thread)
+        threadJoin(q->thread, U64_MAX);
+    return !q->failed;
 }
 
 /* Devuelve 1 si hay datos, 0 si expira, -1 si hay error. */
@@ -1037,12 +1028,13 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
     char full[MAX_PATH];
     char msg[512];
     char err[128] = "";
-    int out = -1;
+    Handle out = 0;
+    uint16_t upath[MAX_PATH];
+    ssize_t ulen;
+    FS_Path fspath;
+    Result fres;
     static char buf[RECV_CHUNK];
-    static char outbufs[2][WRITE_CHUNK];
-    Writer writer;
-    int outidx = 0;
-    size_t out_used = 0;
+    static WriteQueue wq;
     unsigned long long done = 0;
     bool ok = true, cancelled = false;
     u64 last_draw = 0, speed_time = 0;
@@ -1104,14 +1096,35 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
     }
     make_unique_path(full, sizeof(full), srv->state->dest, raw);
 
-    /* open/write evita el buffer de 512/1024 bytes de stdio: cada bloque
-       grande se escribe en la SD con una sola llamada al servicio FS. */
-    out = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (out < 0) {
-        snprintf(msg, sizeof(msg), "No se pudo crear el archivo en %s.",
-                 srv->state->dest);
+    /* Igual que 3hs: ruta UTF-16, FSUSER_OpenFileDirectly y tamano final
+       reservado con FSFILE_SetSize antes de escribir el primer byte. */
+    ulen = utf8_to_utf16(upath, (const uint8_t *)full, strlen(full));
+    if (ulen < 0 || (size_t)ulen >= MAX_PATH - 1) {
+        send_simple(fd, "500 Internal Server Error",
+                    "Ruta destino no valida para la SD.");
+        set_error_notice(srv->state, "Ruta destino no valida");
+        return;
+    }
+    upath[ulen] = 0;
+    fspath = fsMakePath(PATH_UTF16, upath);
+    remove(full);               /* el servicio FS no trunca al abrir */
+    fres = FSUSER_OpenFileDirectly(&out, ARCHIVE_SDMC,
+                                   fsMakePath(PATH_EMPTY, ""), fspath,
+                                   FS_OPEN_CREATE | FS_OPEN_WRITE, 0);
+    if (R_FAILED(fres)) {
+        snprintf(msg, sizeof(msg), "No se pudo crear el archivo: %08lX",
+                 (unsigned long)fres);
         send_simple(fd, "500 Internal Server Error", msg);
         set_error_notice(srv->state, "Error: no se pudo crear el archivo");
+        return;
+    }
+    fres = FSFILE_SetSize(out, total);
+    if (R_FAILED(fres)) {
+        FSFILE_Close(out);
+        snprintf(msg, sizeof(msg), "No se pudo reservar el archivo: %08lX",
+                 (unsigned long)fres);
+        send_simple(fd, "500 Internal Server Error", msg);
+        set_error_notice(srv->state, "Error: no se pudo reservar el archivo");
         return;
     }
 
@@ -1126,8 +1139,7 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
     srv->state->diag_calls = 0;
     srv->state->diag_write_calls = 0;
     srv->state->diag_written = 0;
-    writer_init(&writer, srv->state, out, outbufs);
-    writer_acquire(&writer, 0);
+    wq_init(&wq, srv->state, out);
     speed_time = srv->transfer_start;
     speed_done = 0;
     snprintf(srv->state->last_name, sizeof(srv->state->last_name), "%s", raw);
@@ -1142,8 +1154,7 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
         body0_len = (size_t)total;
     if (body0_len > 0) {
         crc = crc32_update(crc, body0, body0_len);
-        if (!buffer_write(&writer, body0, body0_len,
-                          &outidx, &out_used, err, sizeof(err))) {
+        if (!wq_write(&wq, body0, body0_len, err, sizeof(err))) {
             ok = false;
         } else {
             done += (unsigned long long)body0_len;
@@ -1202,8 +1213,7 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
             break;
         }
         crc = crc32_update(crc, buf, (size_t)n);
-        if (!buffer_write(&writer, buf, (size_t)n,
-                          &outidx, &out_used, err, sizeof(err))) {
+        if (!wq_write(&wq, buf, (size_t)n, err, sizeof(err))) {
             ok = false;
             break;
         }
@@ -1225,20 +1235,15 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
         }
     }
 
-    /* Enviamos el ultimo trozo al escritor y esperamos a que termine. */
-    if (ok && out_used > 0) {
-        if (!writer_submit(&writer, outidx, out_used)) {
-            snprintf(err, sizeof(err), "%s", writer.err);
-            ok = false;
-        }
-        out_used = 0;
-    }
-    if (!writer_finish(&writer)) {
+    /* Enviamos el ultimo trozo y esperamos a que la SD termine. */
+    if (ok && !wq_flush(&wq, err, sizeof(err)))
+        ok = false;
+    if (!wq_finish(&wq)) {
         if (ok && !err[0])
-            snprintf(err, sizeof(err), "%s", writer.err);
+            snprintf(err, sizeof(err), "%s", wq.err);
         ok = false;
     }
-    close(out);
+    FSFILE_Close(out);
     srv->state->last_secs =
         (unsigned)((osGetTime() - srv->transfer_start) / 1000);
 
@@ -1302,9 +1307,12 @@ static void handle_request(Server *srv, int fd, const char *hdr, size_t len,
                            size_t body_off, size_t body_len)
 {
     if (!strncmp(hdr, "POST /upload", 12)) {
+        bool home_was_allowed = aptIsHomeAllowed();
+        aptSetHomeAllowed(false);   /* como 3hs durante la instalacion */
         upload_wifi_lock();
         handle_upload(srv, fd, hdr, len, hdr + body_off, body_len);
         upload_wifi_unlock();
+        aptSetHomeAllowed(home_was_allowed);
     } else if (!strncmp(hdr, "GET /favicon.ico", 16)) {
         send_simple(fd, "204 No Content", "");
     } else if (!strncmp(hdr, "GET /", 5) && (hdr[5] == ' ' || hdr[5] == '?')) {
