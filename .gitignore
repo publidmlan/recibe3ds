@@ -1,0 +1,12 @@
+build/
+error/
+*.elf
+*.3dsx
+*.smdh
+*.map
+*.lst
+
+# Las versiones finales guardadas sí deben versionarse.
+!releases/
+!releases/**/*.3dsx
+!releases/**/*.smdh
