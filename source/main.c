@@ -1254,11 +1254,29 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
 /* Servidor HTTP                                                       */
 /* ------------------------------------------------------------------ */
 
+/* Mismo bloqueo que usa 3hs (ctr/dmn.cc): mantiene el WiFi en estado
+   infrastructura activo y evita el ahorro de energia durante la subida. */
+static void upload_wifi_lock(void)
+{
+    aptSetSleepAllowed(false);
+    NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE);
+    NDMU_LockState();
+}
+
+static void upload_wifi_unlock(void)
+{
+    NDMU_UnlockState();
+    NDMU_LeaveExclusiveState();
+    aptSetSleepAllowed(true);
+}
+
 static void handle_request(Server *srv, int fd, const char *hdr, size_t len,
                            size_t body_off, size_t body_len)
 {
     if (!strncmp(hdr, "POST /upload", 12)) {
+        upload_wifi_lock();
         handle_upload(srv, fd, hdr, len, hdr + body_off, body_len);
+        upload_wifi_unlock();
     } else if (!strncmp(hdr, "GET /favicon.ico", 16)) {
         send_simple(fd, "204 No Content", "");
     } else if (!strncmp(hdr, "GET /", 5) && (hdr[5] == ' ' || hdr[5] == '?')) {
@@ -1382,6 +1400,7 @@ int main(void)
 
     romfsInit();
     acInit();
+    ndmuInit();
 
     strcpy(st.dest, "/3ds/Recibe");
     if (!ensure_dir(st.dest)) {
@@ -1437,6 +1456,7 @@ int main(void)
         free(srv.soc_buf);
         srv.soc_buf = NULL;
     }
+    ndmuExit();
     acExit();
     romfsExit();
     gfxExit();
