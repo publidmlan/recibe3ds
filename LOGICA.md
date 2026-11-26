@@ -1,10 +1,11 @@
-# Lógica completa de Recibe3DS v1.0
+# Lógica completa de Recibe3DS v1.1
 
 Documento pensado para que, en el futuro, otra IA pueda crear una aplicación
 parecida partiendo de este proyecto. Describe **la lógica y las decisiones**,
 no solo el manejo del programa.
 
-La versión documentada es la guardada en `releases/v1.0_20261126/`.
+La versión documentada es la guardada en `releases/v1.1_20261126/`.
+La v1.0 original sigue intacta en `releases/v1.0_20261126/` para comparar.
 
 ---
 
@@ -111,20 +112,22 @@ Componentes:
    los bytes del cuerpo que vinieron en el mismo paquete** (`body0`). Eso evita
    subidas cortadas.
 8. `handle_upload()` valida `Content-Length`, nombre y CRC; aplica
-   `Expect: 100-continue` si hace falta;生成 un nombre único; abre con
-   `open(O_WRONLY|O_CREAT|O_TRUNC, 0666)`.
+   `Expect: 100-continue` si hace falta; genera un nombre único; convierte la
+   ruta a UTF-16; abre con `FSUSER_OpenFileDirectly()` y reserva el tamaño
+   final con `FSFILE_SetSize()`.
 9. Bucle de recepción:
    - `recv(fd, buf, 65536, MSG_DONTWAIT)`.
    - Si da `EAGAIN`, espera con `select()` 100 ms y vuelve a intentar.
    - Comprueba START en cada vuelta.
    - Actualiza CRC con los bytes recibidos.
-   - Los mete en uno de los dos buffers de 64 KB.
-   - Cuando el buffer se llena, se lo pasa al hilo escritor y se cambia al otro.
+   - Los junta en un bloque de 64 KB y lo mete en la cola circular de 8.
    - Cada 200 ms redibuja progreso, velocidad y segundos.
-10. El hilo escritor vuelca el buffer lleno a la SD con `write()`. Mientras tanto
-    el hilo principal sigue recibiendo. Por eso se solapan red y SD.
+10. El hilo escritor saca bloques de la cola y los vuelca con
+    `FSFILE_Write(..., FS_WRITE_FLUSH)`. El lector no espera a que termine:
+    por eso se solapan red y SD sin tirones.
 11. Al terminar, se envía el último trozo parcial, se espera al escritor
-    (`threadJoin`) y se cierra el archivo.
+    (`threadJoin`), se cierra con `FSFILE_Close()` y se restauran los permisos
+    de Home.
 12. Se compara el CRC calculado con el esperado:
     - coincide → `CRC OK`, mensaje `200 OK`, archivo conservado;
     - no coincide / error / START → `remove(full)`, respuesta de error.
@@ -248,36 +251,35 @@ mientras done < total:
     cada 200 ms -> dibujar progreso
 ```
 
-### 6.4 Escritor de doble buffer
+### 6.4 Cola circular de 8 bloques
 
 ```
-estado: ready = -1, writing = -1
+estado: items[8], head = 0, tail = 0, count = 0
 
 hilo escritor:
-    esperar a que ready >= 0 o quit
-    idx = ready; ready = -1; writing = idx
-    write_all_file(bufs[idx], len[idx])
-    writing = -1
-    si hubo error -> failed = true
-    despertar al lector
+    esperar a que count > 0 o quit
+    item = items[tail]; tail = (tail + 1) % 8; count--
+    despertar al lector (queda un hueco libre)
+    FSFILE_Write(file, offset, item.data, item.len, FS_WRITE_FLUSH)
+    offset += item.len
+    si hubo error -> failed = true; despertar al lector
 
 lector:
-    cuando buffer se llena:
-        esperar a que ready < 0
-        len[idx] = 65536; ready = idx; despertar escritor
-        idx ^= 1
-        esperar a que ese buffer no esté en ready/writing
+    juntar recv() en un bloque de 64 KB
+    cuando se llena: copiarlo en items[head], head = (head + 1) % 8, count++
+    si count == 8, esperar a que quede un hueco
 ```
 
 Al final se envía el resto parcial, se marca `quit`, se hace `threadJoin` y
-solo entonces se cierra el fichero.
+solo entonces se cierra el fichero con `FSFILE_Close()`.
 
 ### 6.5 Escritura SD
 
-Se usa `open()`/`write()` directo, **no `fopen`/`fwrite`**, para evitar el
-buffer de stdio. `write_all_file()` soporta escrituras parciales y `EAGAIN`
-(espera con `select()` hasta 1000 ms). Mide `diag_write_ms`,
-`diag_write_calls` y `diag_written` para el diagnóstico.
+Se usa la API FS de libctru, **`FSFILE_Write(..., FS_WRITE_FLUSH)`**, no
+`fopen`/`fwrite` ni `write()` de newlib. Antes de recibir se llama a
+`FSUSER_OpenFileDirectly()` con la ruta UTF-16 y a `FSFILE_SetSize(file, total)`
+para preasignar el archivo. Mide `diag_write_ms`, `diag_write_calls` y
+`diag_written` para el diagnóstico.
 
 ### 6.6 Explorador
 
@@ -382,12 +384,14 @@ El CRC del último ensayo falló porque `find_header()` comparaba solo el
 prefijo: `X-File-CRC` devolvía el valor de `X-File-CRC-Total`. Ahora exige
 longitud exacta del nombre de cabecera.
 
-**Récord final:** 90 s, `Red 75342ms/2138`, `SD 37892ms/1298`,
-`Bloque SD 65504 B`, `Win TCP 65535 B`, `CRC OK`.
-**Mejor con NDM lock:** 78 s, `Red 62200ms/1855`, `SD 38215ms/1298`.
+**Configuración actual (v1.1):** 78 s, `Red 64798ms/1976`,
+`SD 27353ms/1298`, `Bloque SD 65504 B`, `Win TCP 65535 B`, `CRC OK`.
+**v1.0 histórica:** 90 s, `Red 75342ms/2138`, `SD 37892ms/1298`, `CRC OK`.
+**v1.0 + NDM lock:** 78 s, `Red 62200ms/1855`, `SD 38215ms/1298`.
 
-Configuración ganadora: **64 KB, 2 buffers, core 0, prioridad 0x20,
-ventana 65535, 2 MB SOCU, VBlank activo**.
+Configuración ganadora: **cola de 8 × 64 KB, `FSFILE_SetSize()` +
+`FSFILE_Write(..., FS_WRITE_FLUSH)`, NDM lock, Home lock, core 0,
+prioridad 0x20, ventana 65535, 2 MB SOCU, VBlank activo**.
 
 ---
 
@@ -415,8 +419,8 @@ Para una app parecida, mantén la estructura y cambia solo el dominio:
 2. Conserva el contrato `POST /upload` con cabeceras `X-File-*` y cuerpo raw.
 3. Conserva CRC en el cliente + verificación en el servidor + borrado del
    parcial.
-4. Conserva el patrón **lector + hilo escritor con doble buffer** si el
-   destino es una tarjeta SD o almacenamiento lento.
+4. Conserva el patrón **lector + cola circular de 8 bloques + hilo escritor**
+   si el destino es una tarjeta SD o almacenamiento lento.
 5. Ajusta los colores, textos y carpeta destino, pero no los parámetros de
    red/SD que dimos en §9.
 6. Si cambias la web, regenera la copia embebida.
@@ -430,8 +434,9 @@ Para una app parecida, mantén la estructura y cambia solo el dominio:
 > el puerto 8080, sin HTTPS. El navegador calculará CRC-32 IEEE (8 hex) al
 > seleccionar cada archivo y lo enviará en `X-File-CRC`, con el nombre en
 > `X-File-Name` y el archivo como cuerpo raw con `Content-Length`. La 3DS debe
-> recibir en bloques de 64 KB, escribir en la SD en un hilo secundario con dos
-> buffers alternos de 64 KB, verificar el CRC mientras recibe, borrar el parcial
+> recibir en bloques de 64 KB, meterlos en una cola circular de 8 y escribir en
+> la SD en un hilo secundario con `FSFILE_Write(..., FS_WRITE_FLUSH)` tras
+> preasignar con `FSFILE_SetSize()`, verificar el CRC mientras recibe, borrar el parcial
 > si falla o si se pulsa START, y mostrar progreso, velocidad y segundos en
 > consola y en la web. Mantén una sola conexión por archivo, nombres únicos
 > `nombre_1.ext`, español, y la primera línea de la pantalla alta terminada en
@@ -450,5 +455,6 @@ Para una app parecida, mantén la estructura y cambia solo el dominio:
 | `romfs/index.html` | Página editable: CRC, cola, barra, velocidad |
 | `Makefile` | Compilación 3DSX + SMDH |
 | `README.md` | Uso, compilación, límites y experimentos |
-| `releases/v1.0_20261126/` | Copia exacta y autónoma de esta versión |
+| `releases/v1.1_20261126/` | Copia exacta y autónoma de esta versión |
+| `releases/v1.0_20261126/` | Copia exacta de la versión anterior |
 | `LOGICA.md` | Este documento |

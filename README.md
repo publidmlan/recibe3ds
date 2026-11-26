@@ -18,8 +18,10 @@ instalar nada en el PC.
   **tiempo transcurrido en segundos**; al terminar aparece el total.
 - Código final limpio: se quitó el módulo experimental de conexiones
   paralelas y el HTML embebido solo calcula el CRC completo del archivo.
-- La SD se escribe en un **hilo secundario con doble buffer**, así que la red
-  no se detiene mientras se vuelca cada bloque.
+- La SD se escribe en un **hilo secundario con una cola circular de 8 bloques
+  de 64 KB**, así que la red no se detiene mientras se vuelca cada bloque. El
+  archivo se preasigna con `FSFILE_SetSize()` y cada bloque se escribe con
+  `FS_WRITE_FLUSH`, igual que 3hs.
 - La carpeta de destino se elige dentro de la app con el pad.
 - Los archivos se escriben directamente en la SD (no se cargan enteros en RAM).
 - Si un archivo ya existe, se guarda como `nombre_1.ext`, `nombre_2.ext`, etc.
@@ -177,7 +179,8 @@ recibe3ds/
 ├── Makefile          Compilación (3DSX + SMDH)
 ├── icon.png          Icono de 48x48
 ├── releases/
-│   └── v1.0_20261126/ Copia íntegra de la primera versión final
+│   ├── v1.0_20261126/ Copia íntegra de la primera versión final
+│   └── v1.1_20261126/ Copia íntegra de la versión base actual
 ├── romfs/
 │   └── index.html    Página web (se lee desde aquí, con copia embebida)
 └── source/
@@ -187,11 +190,16 @@ recibe3ds/
 
 ## Versiones guardadas
 
+- **v1.1_20261126** — versión base actual: **78 s** en el archivo de
+  referencia, `Red 64798ms/1976`, `SD 27353ms/1298`,
+  `Bloque SD 65504 B`, `Win TCP 65535 B`, `CRC OK`. Incluye cola de 8,
+  preasignación, `FS_WRITE_FLUSH`, bloqueo NDM y bloqueo del botón Home.
+  Está en `releases/v1.1_20261126/` con binario, SMDH y fuente exactos. El
+  `Recibe3DS.3dsx` de la raíz es idéntico al de esta carpeta.
 - **v1.0_20261126** — primera versión final: **90 s** en el archivo de
   referencia, `Red 75342ms/2138`, `SD 37892ms/1298`, `Win TCP 65535 B`,
   `CRC OK`. Está en `releases/v1.0_20261126/` con binario, SMDH y fuente
-  exactos. El `Recibe3DS.3dsx` de la raíz es la copia de trabajo para seguir
-  optimizando.
+  exactos, conservada para comparar o revertir.
 
 ## Documentación de la lógica
 
@@ -266,7 +274,7 @@ pruebas ya resueltas.
 
   Conclusión: 64 KB, 2 buffers, core 0 y prioridad `0x20` es un óptimo local.
   Cambiar el tamaño, el número de buffers, el core, la prioridad o la espera al
-  VBlank empeoró el resultado, así que la v1.0 sigue siendo la versión final.
+  VBlank empeoró el resultado, así que esos parámetros se conservan en v1.1.
 - **Bloqueo WiFi/NDM estilo 3hs:** mantener `aptSetSleepAllowed(false)` y
   `NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE)` durante la
   subida bajó a **78 s** (`Red 62200ms/1855`, `SD 38215ms/1298`), sin tocar la
