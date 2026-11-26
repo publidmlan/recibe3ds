@@ -372,9 +372,18 @@ mismo archivo de referencia y el CRC siempre salió bien salvo que se indique.
 | 1 MB de contexto SOCU | ventana 32 KB | 2 MB |
 | 2,5 / 3 / 4 MB de contexto | fallos de conexión | 2 MB |
 | Ventana 65536 | `ERR_EMPTY_RESPONSE` | 65535 |
+| `SO_RCVBUF` 131071 | `setsockopt()` = −2, ventana 8192 B, 137 s | 65535 |
+| Bloqueo WiFi/NDM estilo 3hs | 78 s, `Red 62200ms/1855` | Mantenerlo |
+| 2 `POST` + escritor por parte | 80 s, `Red 51162ms` | No compensa |
+| 2 `POST` + cola circular de 8 | 88 s, CRC incorrecto | Descartado |
+
+El CRC del último ensayo falló porque `find_header()` comparaba solo el
+prefijo: `X-File-CRC` devolvía el valor de `X-File-CRC-Total`. Ahora exige
+longitud exacta del nombre de cabecera.
 
 **Récord final:** 90 s, `Red 75342ms/2138`, `SD 37892ms/1298`,
 `Bloque SD 65504 B`, `Win TCP 65535 B`, `CRC OK`.
+**Mejor con NDM lock:** 78 s, `Red 62200ms/1855`, `SD 38215ms/1298`.
 
 Configuración ganadora: **64 KB, 2 buffers, core 0, prioridad 0x20,
 ventana 65535, 2 MB SOCU, VBlank activo**.
@@ -391,6 +400,8 @@ ventana 65535, 2 MB SOCU, VBlank activo**.
   mensaje `Cancelado desde la 3DS.`
 - Error de red, `write()` fallido o CRC distinto → `remove(full)` y
   mensaje con el detalle.
+- Los avisos de error (incluido `CRC MAL - archivo borrado`) se pintan en rojo
+  en ambas pantallas; los avisos informativos siguen en amarillo.
 - En todos los casos se libera el hilo escritor antes de cerrar el archivo.
 
 ---

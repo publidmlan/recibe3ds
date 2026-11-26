@@ -267,6 +267,17 @@ pruebas ya resueltas.
   Conclusión: 64 KB, 2 buffers, core 0 y prioridad `0x20` es un óptimo local.
   Cambiar el tamaño, el número de buffers, el core, la prioridad o la espera al
   VBlank empeoró el resultado, así que la v1.0 sigue siendo la versión final.
+- **Bloqueo WiFi/NDM estilo 3hs:** mantener `aptSetSleepAllowed(false)` y
+  `NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE)` durante la
+  subida bajó a **78 s** (`Red 62200ms/1855`, `SD 38215ms/1298`), sin tocar la
+  ventana de 65535 B. Es la configuración base actual.
+- **Dos `POST` paralelos (2 MB/s):** con dos conexiones y un escritor por parte
+  dio 80 s; con una cola circular de 8 × 64 KB dio 88 s y CRC incorrecto (la
+  cabecera `X-File-CRC` aceptaba por prefijo `X-File-CRC-Total`). Descartado:
+  la red baja pero el total no mejora. Se volvió a **una sola conexión**.
+- **Errores en rojo:** si el CRC falla, la pantalla alta muestra `ERROR` y
+  `CRC MAL - archivo borrado` en rojo, y el aviso de la pantalla baja también
+  se pinta en rojo. El archivo parcial se borra siempre.
 - La velocidad de la web se promedia en ventanas de 500 ms para evitar picos
   falsos de decenas de MB/s. La 3DS muestra además `Tiempo: N s` en directo y
   el total al terminar.

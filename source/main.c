@@ -71,6 +71,8 @@ typedef struct {
     int     diag_rcvbuf;
     u32     last_crc;
     bool    crc_ok;
+    bool    crc_failed;          /* el ultimo envio fallo por CRC */
+    bool    notice_err;          /* el aviso actual es un error */
     unsigned last_secs;          /* duracion del ultimo envio, en segundos */
 } AppState;
 
@@ -127,13 +129,28 @@ typedef struct {
 /* Utilidades generales                                                */
 /* ------------------------------------------------------------------ */
 
+static void set_notice_v(AppState *st, bool err, const char *fmt, va_list ap)
+{
+    vsnprintf(st->notice, sizeof(st->notice), fmt, ap);
+    st->notice_until = osGetTime() + NOTICE_MS;
+    st->notice_err = err;
+}
+
 static void set_notice(AppState *st, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(st->notice, sizeof(st->notice), fmt, ap);
+    set_notice_v(st, false, fmt, ap);
     va_end(ap);
-    st->notice_until = osGetTime() + NOTICE_MS;
+}
+
+/* Avisos de error se pintan en rojo en la pantalla baja. */
+static void set_error_notice(AppState *st, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    set_notice_v(st, true, fmt, ap);
+    va_end(ap);
 }
 
 static bool join_path(char *out, size_t cap, const char *a, const char *b)
@@ -289,7 +306,7 @@ static void browser_input(Browser *b, AppState *st, u32 keys)
         if (join_path(next, sizeof(next), b->cwd, b->names[b->sel]))
             browser_open(b, next);
         else
-            set_notice(st, "Ruta demasiado larga");
+            set_error_notice(st, "Ruta demasiado larga");
     }
     if (keys & KEY_B) {
         browser_go_up(b);
@@ -360,12 +377,18 @@ static void draw_top(AppState *st, Server *srv)
         printf("Ultimo: ");
         print_tail(st->last_name, 38);
         printf("\n");
-        printf("%s / %s\n", size, st->last_ok ? "GUARDADO" : "ERROR");
+        printf("%s", size);
+        if (st->last_ok)
+            printf(" / %sGUARDADO%s\n", CONSOLE_GREEN, CONSOLE_RESET);
+        else
+            printf(" / %sERROR%s\n", CONSOLE_RED, CONSOLE_RESET);
         if (st->last_ok) {
-            printf("%sCRC %s %08lX%s\n",
-                   st->crc_ok ? CONSOLE_GREEN : CONSOLE_RED,
-                   st->crc_ok ? "OK" : "MAL",
+            printf("%sCRC OK %08lX%s\n", CONSOLE_GREEN,
                    (unsigned long)st->last_crc, CONSOLE_RESET);
+        } else if (st->crc_failed) {
+            printf("%sCRC MAL - archivo borrado%s\n", CONSOLE_RED, CONSOLE_RESET);
+        } else {
+            printf("%sENVIO FALLIDO%s\n", CONSOLE_RED, CONSOLE_RESET);
         }
         if (srv->transferring) {
             printf("Tiempo: %u s\n",
@@ -431,7 +454,7 @@ static void draw_browser(Browser *b, AppState *st)
     printf("START: salir\n");
 
     if (show_notice) {
-        printf("\n%s", CONSOLE_YELLOW);
+        printf("\n%s", st->notice_err ? CONSOLE_RED : CONSOLE_YELLOW);
         print_tail(st->notice, 38);
         printf("%s\n", CONSOLE_RESET);
     }
@@ -490,14 +513,14 @@ static bool net_try_start(Server *srv)
 
     srv->soc_buf = (u32 *)memalign(SOC_ALIGN, SOC_BUFFERSIZE);
     if (!srv->soc_buf) {
-        set_notice(srv->state, "Sin memoria para la red");
+        set_error_notice(srv->state, "Sin memoria para la red");
         return false;
     }
 
     if (R_FAILED(socInit(srv->soc_buf, SOC_BUFFERSIZE))) {
         free(srv->soc_buf);
         srv->soc_buf = NULL;
-        set_notice(srv->state, "No se pudo iniciar SOCU");
+        set_error_notice(srv->state, "No se pudo iniciar SOCU");
         return false;
     }
 
@@ -509,7 +532,7 @@ static bool net_try_start(Server *srv)
         socExit();
         free(srv->soc_buf);
         srv->soc_buf = NULL;
-        set_notice(srv->state, "IP de WiFi no valida");
+        set_error_notice(srv->state, "IP de WiFi no valida");
         return false;
     }
     snprintf(g_ip, sizeof(g_ip), "%s", inet_ntoa(ip));
@@ -519,7 +542,7 @@ static bool net_try_start(Server *srv)
         socExit();
         free(srv->soc_buf);
         srv->soc_buf = NULL;
-        set_notice(srv->state, "No se pudo crear el socket");
+        set_error_notice(srv->state, "No se pudo crear el socket");
         return false;
     }
 
@@ -545,7 +568,7 @@ static bool net_try_start(Server *srv)
         socExit();
         free(srv->soc_buf);
         srv->soc_buf = NULL;
-        set_notice(srv->state, "No se pudo abrir el puerto 8080");
+        set_error_notice(srv->state, "No se pudo abrir el puerto 8080");
         return false;
     }
 
@@ -808,7 +831,9 @@ static const char *find_header(const char *hdr, size_t len, const char *name)
             break;
         llen = (size_t)(e - line);
         colon = memchr(line, ':', llen);
-        if (colon && (size_t)(colon - line) >= nlen &&
+        /* Igualdad exacta: si no, "X-File-CRC" tambien aceptaba
+           "X-File-CRC-Total" y el CRC salia mal. */
+        if (colon && (size_t)(colon - line) == nlen &&
             !strncasecmp(line, name, nlen)) {
             const char *v = colon + 1;
             while (v < e && (*v == ' ' || *v == '\t'))
@@ -1086,13 +1111,14 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
         snprintf(msg, sizeof(msg), "No se pudo crear el archivo en %s.",
                  srv->state->dest);
         send_simple(fd, "500 Internal Server Error", msg);
-        set_notice(srv->state, "Error: no se pudo crear el archivo");
+        set_error_notice(srv->state, "Error: no se pudo crear el archivo");
         return;
     }
 
     srv->transferring = true;
     srv->transfer_start = osGetTime();
     srv->state->crc_ok = false;
+    srv->state->crc_failed = false;
     srv->state->last_crc = 0;
     crc = 0xFFFFFFFFu;
     srv->state->diag_recv_ms = 0;
@@ -1223,6 +1249,7 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
             snprintf(err, sizeof(err),
                      "CRC incorrecto: esperado %08lX, calculado %08lX",
                      (unsigned long)expected_crc, (unsigned long)actual);
+            srv->state->crc_failed = true;
             ok = false;
         } else {
             srv->state->crc_ok = true;
@@ -1232,7 +1259,8 @@ static void handle_upload(Server *srv, int fd, const char *hdr, size_t hdr_len,
     if (!ok || cancelled) {
         remove(full);
         srv->state->last_ok = false;
-        set_notice(srv->state, "%s", cancelled ? "Transferencia cancelada" : err);
+        set_error_notice(srv->state, "%s",
+                         cancelled ? "Transferencia cancelada" : err);
         snprintf(msg, sizeof(msg), "%s", cancelled ? "Cancelado desde la 3DS." : err);
         send_simple(fd, "400 Bad Request", msg);
     } else {
@@ -1405,7 +1433,7 @@ int main(void)
     strcpy(st.dest, "/3ds/Recibe");
     if (!ensure_dir(st.dest)) {
         strcpy(st.dest, "/");
-        set_notice(&st, "No se pudo crear /3ds/Recibe");
+        set_error_notice(&st, "No se pudo crear /3ds/Recibe");
     }
     browser_open(&browser, st.dest);
 
