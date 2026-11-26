@@ -278,6 +278,12 @@ pruebas ya resueltas.
 - **Errores en rojo:** si el CRC falla, la pantalla alta muestra `ERROR` y
   `CRC MAL - archivo borrado` en rojo, y el aviso de la pantalla baja también
   se pinta en rojo. El archivo parcial se borra siempre.
+- **Imitación completa de 3hs (configuración actual):** cola circular de 8 ×
+  64 KB, `FSUSER_OpenFileDirectly()` + `FSFILE_SetSize()` antes de recibir,
+  `FSFILE_Write(..., FS_WRITE_FLUSH)` y `aptSetHomeAllowed(false)` durante la
+  subida. Medición: **78 s**, `Red 64798ms/1976`, `SD 27353ms/1298`,
+  `CRC OK`. La SD bajó de 39 s a 27 s y la velocidad sale más constante, pero
+  la red sigue mandando: el total no mejora respecto a los 78/79 s anteriores.
 - La velocidad de la web se promedia en ventanas de 500 ms para evitar picos
   falsos de decenas de MB/s. La 3DS muestra además `Tiempo: N s` en directo y
   el total al terminar.

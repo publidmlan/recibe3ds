@@ -376,6 +376,7 @@ mismo archivo de referencia y el CRC siempre salió bien salvo que se indique.
 | Bloqueo WiFi/NDM estilo 3hs | 78 s, `Red 62200ms/1855` | Mantenerlo |
 | 2 `POST` + escritor por parte | 80 s, `Red 51162ms` | No compensa |
 | 2 `POST` + cola circular de 8 | 88 s, CRC incorrecto | Descartado |
+| Cola 8 + `FSFILE_SetSize` + `FS_WRITE_FLUSH` + Home lock | 78 s, `Red 64798ms`, `SD 27353ms` | SD más rápida y velocidad estable; red sigue mandando |
 
 El CRC del último ensayo falló porque `find_header()` comparaba solo el
 prefijo: `X-File-CRC` devolvía el valor de `X-File-CRC-Total`. Ahora exige
