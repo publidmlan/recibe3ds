@@ -173,6 +173,7 @@ La app vuelve automáticamente a "Esperando archivos..." y admite más envíos.
 
 ```
 recibe3ds/
+├── LOGICA.md         Lógica completa para recrear el proyecto con IA
 ├── Makefile          Compilación (3DSX + SMDH)
 ├── icon.png          Icono de 48x48
 ├── releases/
@@ -191,6 +192,13 @@ recibe3ds/
   `CRC OK`. Está en `releases/v1.0_20261126/` con binario, SMDH y fuente
   exactos. El `Recibe3DS.3dsx` de la raíz es la copia de trabajo para seguir
   optimizando.
+
+## Documentación de la lógica
+
+`LOGICA.md` contiene la arquitectura, el protocolo HTTP, los algoritmos, las
+constantes exactas, los estados internos y todos los experimentos descartados.
+Está pensado para que otra IA pueda crear una aplicación parecida sin repetir
+pruebas ya resueltas.
 
 ## Solución de problemas
 
